@@ -157,10 +157,14 @@ nc -vz <public-ip> 2234                # only if the router forwards it
 - `41641/udp` is allowed through UFW for Tailscale direct connections. A
   router forward is optional; Tailscale NAT traversal usually works without
   one.
-- UPnP can stay for Deluge; UFW still blocks everything except the allowed
-  ports.
-- Nicotine+ has UPnP off, so it needs a static `2234/tcp` forward for inbound
-  peers. Outgoing downloads work without it.
+- UPnP can stay for Deluge and Nicotine+; UFW still blocks everything except
+  the allowed ports.
+- Nicotine+ currently uses UPnP (`upnp = True`) and binds
+  `192.168.0.104:2234`, so a static `2234/tcp` forward is still recommended for
+  inbound peers. Outgoing downloads work without it.
+- Because Nicotine+ binds the LAN address, Tailscale clients cannot reach
+  `2234/tcp` directly. Add a Tailscale-side relay only if that is needed; the
+  firewall itself allows Tailscale to every port.
 
 ## Rollback
 

@@ -64,7 +64,8 @@ Docker publishes ports through its own chains, bypassing UFW. Check that:
 - [ ] Deluge: `DELUGE_PIN=true` when the torrent port must be stable;
       `random_port=False` and `listen_ports=(TORRENT_PORT, TORRENT_PORT)` are
       applied; a restart fallback exists if the daemon does not rebind.
-- [ ] Nicotine+: fixed listen port, UPnP off, host networking if Flatpak.
+- [ ] Nicotine+: fixed listen port, UPnP disabled where possible, host
+      networking if Flatpak.
 - [ ] Tailscale: direct connections still work (`41641/udp` allowed); MagicDNS
       and `tailscale serve` are unaffected because they are tailnet-side.
 - [ ] DNS: LAN clients can still reach Pi-hole on `53` (Docker rule covers it).
