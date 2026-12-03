@@ -22,6 +22,7 @@
 # Rollback:
 #   sudo systemctl disable --now docker-lan-tailnet-only.service
 #   sudo iptables -F DOCKER-USER
+#   sudo cp -a /root/firewall-backup-<host>-<timestamp>/default-ufw /etc/default/ufw
 #   sudo ufw --force reset && sudo ufw disable
 #   Restore app configuration from /root/firewall-backup-<host>-<timestamp>/.
 #
@@ -740,6 +741,7 @@ echo
 echo "Rollback:"
 echo "  sudo systemctl disable --now docker-lan-tailnet-only.service"
 echo "  sudo iptables -F DOCKER-USER"
+echo "  sudo cp -a ${BACKUP_DIR}/default-ufw /etc/default/ufw"
 echo "  sudo ufw --force reset && sudo ufw disable"
 if [[ "${DELUGE_PIN}" == "true" ]]; then
   echo "  Deluge: deluge-console \"config --set random_port True\""
