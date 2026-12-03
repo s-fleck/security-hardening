@@ -45,7 +45,7 @@ them:
 
 | Flag | Effect |
 |---|---|
-| `SSH_KEY_ONLY` | Installs an `sshd_config.d` drop-in (keys only, no root login), validates it with `sshd -t`, and reloads SSH. Aborts if the admin user has no `authorized_keys`. |
+| `SSH_KEY_ONLY` | Installs an `sshd_config.d` drop-in (keys only, no root login), validates it with `sshd -t`, verifies the effective `sshd -T` settings, and reloads SSH. Aborts if the admin user has no usable key. |
 | `DISABLE_LAN_ADVERTISING` | Disables `avahi-daemon` and `cups-browsed`. |
 | `SONARR_AUTH_ENABLE` | Sets Sonarr's `AuthenticationRequired` to `Enabled` and restarts Sonarr. |
 | `FLARESOLVERR_LOCALHOST` | Changes the FlareSolverr compose port mapping to `127.0.0.1:<port>:<port>` and recreates the container. |
@@ -74,15 +74,18 @@ The script:
 
 1. Backs up `/etc/ufw`, iptables, and Deluge's config to
    `/root/firewall-backup-<host>-<timestamp>/`.
-2. Pins Deluge to a fixed listen port (if `DELUGE_PIN=true`).
-3. Resets and enables UFW with the policy above.
-4. Installs the `DOCKER-USER` rules and their systemd unit.
-5. Runs local reachability checks and a simulated public-source test.
-6. Writes a log to `/tmp/opencode/firewall-lockdown-<host>-<timestamp>.log`.
+2. Applies the optional app hardening enabled in `HOST CONFIG` (SSH,
+   Avahi/CUPS, Sonarr, FlareSolverr).
+3. Pins Deluge to a fixed listen port (if `DELUGE_PIN=true`).
+4. Installs the `DOCKER-USER` rules and their systemd unit, then applies them.
+5. Resets and enables UFW with the policy above, then reasserts the Docker
+   rules.
+6. Runs local reachability checks and a simulated public-source test.
+7. Writes a log to `/tmp/opencode/firewall-lockdown-<host>-<timestamp>.log`.
 
 UFW is only enabled after the full allow-list is installed. If the script
-fails earlier, it leaves UFW in its previous state rather than enabling a
-default-deny firewall with partial rules.
+fails before that point, it never enables a partial default-deny rule set; on
+these hosts it remains disabled rather than risking a lockout.
 
 ## Add a host
 
@@ -128,8 +131,16 @@ management and web UI ports.
 ```bash
 sudo systemctl disable --now docker-lan-tailnet-only.service
 sudo iptables -F DOCKER-USER
-sudo ufw --force reset && sudo ufw disable
+sudo ufw --force disable
+sudo cp -a /root/firewall-backup-<host>-<timestamp>/ufw/. /etc/ufw/
+sudo cp -a /root/firewall-backup-<host>-<timestamp>/default-ufw /etc/default/ufw
 ```
 
-Restore host-specific state (for example Deluge's `random_port`) from the
-backup directory printed by the script.
+This restores the UFW files captured before the script ran. If UFW was enabled
+before, apply the restored rules with `sudo ufw --force enable`. Restore
+host-specific state (for example Deluge's `random_port`) from the same backup
+directory.
+
+The Docker helper owns `DOCKER-USER` and flushes it on every apply. Do not add
+rules to that chain by hand; change the shared helper template in the host
+scripts and keep them identical outside `HOST CONFIG`.

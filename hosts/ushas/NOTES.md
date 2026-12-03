@@ -21,6 +21,21 @@
 | Public internet | only `50533/tcp+udp` (Deluge), `34632/tcp` (Nicotine+), `41641/udp` (Tailscale direct) |
 | Everything else | deny |
 
+## Before running
+
+These host-specific assumptions cannot be verified from yesod:
+
+```bash
+systemctl status deluged --no-pager
+readlink -f /home/hoelk/.config/deluge
+ss -ltnp | grep -E ':(50533|34632)\b'
+```
+
+The script pins Deluge through `DELUGE_USER=hoelk`, `DELUGE_SERVICE=deluged`,
+and `DELUGE_CFG=/home/hoelk/.config/deluge`. If `deluged` is a user unit or
+runs as another user, adjust the `HOST CONFIG` block before running. The public
+`NICOTINE_PORT=34632` must match Nicotine+'s configured listen port.
+
 ## Run
 
 From the repo root:
@@ -87,12 +102,17 @@ nc -vz 81.217.182.201 34632            # Nicotine+
 ```bash
 sudo systemctl disable --now docker-lan-tailnet-only.service
 sudo iptables -F DOCKER-USER
+sudo ufw --force disable
+sudo cp -a /root/firewall-backup-ushas-<timestamp>/ufw/. /etc/ufw/
 sudo cp -a /root/firewall-backup-ushas-<timestamp>/default-ufw /etc/default/ufw
-sudo ufw --force reset && sudo ufw disable
+# Only if UFW was enabled before the script ran:
+# sudo ufw --force enable
 deluge-console "config --set random_port True"
 ```
 
-Restore the rest from `/root/firewall-backup-ushas-<timestamp>/` if needed.
+If you only need the firewall off, `sudo ufw --force disable` is enough; the
+copy restores previously configured UFW rules and policy files. Restore the
+rest from `/root/firewall-backup-ushas-<timestamp>/` if needed.
 
 ## Follow-ups (not changed by the script)
 

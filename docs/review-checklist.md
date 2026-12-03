@@ -52,11 +52,12 @@ inbound must be reachable or the service degrades; for web UIs it must not be.
 Docker publishes ports through its own chains, bypassing UFW. Check that:
 
 - [ ] Every `docker ps` published port is covered by the `DOCKER-USER` policy.
-- [ ] The chain allows established/related traffic, loopback, Tailscale, LAN,
-      and Docker networks, then drops.
+- [ ] The chain allows related and reply-direction established traffic,
+      loopback, Tailscale, LAN, and Docker networks, then drops.
 - [ ] The systemd unit is `WantedBy=multi-user.target` and `PartOf=docker.service`.
 - [ ] The helper waits for Docker to create `DOCKER-USER` before writing.
-- [ ] IPv6 is handled if Docker IPv6 is enabled on that host.
+- [ ] The IPv6 `DOCKER-USER` chain is flushed and default-dropped if Docker
+      created it.
 - [ ] Re-running the script or restarting Docker does not leave the chain empty.
 
 ## 6. Service-specific checks
@@ -75,9 +76,10 @@ Docker publishes ports through its own chains, bypassing UFW. Check that:
 Only enable these flags when the host actually has the service and a backup
 path exists:
 
-- [ ] `SSH_KEY_ONLY`: the admin user has at least one key in `authorized_keys`;
-      the drop-in passes `sshd -t`; `sshd -T` reports
-      `passwordauthentication no`.
+- [ ] `SSH_KEY_ONLY`: the admin user has at least one usable key in
+      `authorized_keys`; the drop-in passes `sshd -t`; `sshd -T` reports
+      `passwordauthentication no`, `kbdinteractiveauthentication no`,
+      `pubkeyauthentication yes`, and `permitrootlogin no`.
 - [ ] `DISABLE_LAN_ADVERTISING`: the host has no printers or mDNS consumers
       that need Avahi/CUPS browsing.
 - [ ] `SONARR_AUTH_ENABLE`: Sonarr is restarted after the config edit, and
@@ -91,8 +93,9 @@ path exists:
 ## 8. Verification
 
 - [ ] Local checks hit both the LAN IP and the Tailscale IP.
-- [ ] The simulated public-source test runs from a non-private subnet and
-      fails closed if namespaces are unavailable.
+- [ ] The simulated public-source test runs from `203.0.113.0/24`, outside the
+      allowed LAN/Tailscale/Docker ranges, and exits nonzero if namespaces are
+      unavailable.
 - [ ] The summary prints the correct router forwards and rollback steps.
 
 ## 9. Red flags
@@ -103,6 +106,8 @@ Reject or fix if you see:
 - A public allow for `22`, `53`, `80`, `443`, `8080`, `8083`, `8096`, `8112`,
   `8191`, `8443`, `8989`, `13378`, `19999`, or `9696`.
 - `-j ACCEPT` before the final `DROP` in `DOCKER-USER` for a broad source.
+- Allowing all `ESTABLISHED` traffic before the source checks; that keeps
+  pre-existing public connections to Docker-published ports alive.
 - Literal IPs, usernames, or interface names outside the `HOST CONFIG` block.
 - A second host whose body differs from `ushas` without a documented reason.
 - Rollback instructions that do not restore the previous firewall state.

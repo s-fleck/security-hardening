@@ -22,8 +22,10 @@
 # Rollback:
 #   sudo systemctl disable --now docker-lan-tailnet-only.service
 #   sudo iptables -F DOCKER-USER
+#   sudo ufw --force disable
+#   sudo cp -a /root/firewall-backup-<host>-<timestamp>/ufw/. /etc/ufw/
 #   sudo cp -a /root/firewall-backup-<host>-<timestamp>/default-ufw /etc/default/ufw
-#   sudo ufw --force reset && sudo ufw disable
+#   # If UFW was enabled before: sudo ufw --force enable
 #   Restore app configuration from /root/firewall-backup-<host>-<timestamp>/.
 #
 set -euo pipefail
@@ -140,6 +142,7 @@ echo
 # enabling a default-deny firewall with partial rules and locking you out.
 # ---------------------------------------------------------------------------
 UFW_RULES_READY=0
+DOCKER_POLICY_FAILED=0
 ensure_firewall_on() {
   if [[ ${UFW_RULES_READY} -eq 1 ]] && ! ufw status 2>/dev/null | grep -q '^Status: active'; then
     echo "WARNING: UFW is not active at exit; enabling with the full rule set."
@@ -205,9 +208,8 @@ echo "Backups written to ${BACKUP_DIR}"
 if [[ "${SSH_KEY_ONLY}" == "true" ]]; then
   echo
   echo "--- SSH: keys-only authentication ---"
-  if ! grep -qE '(^|[[:space:]])(ssh-(rsa|ed25519|dss)|ecdsa-sha2-|sk-ssh-)' \
-      "${SSH_ADMIN_HOME}/.ssh/authorized_keys" 2>/dev/null; then
-    echo "ERROR: no SSH public key found for ${SSH_ADMIN_USER} in ${SSH_ADMIN_HOME}/.ssh/authorized_keys."
+  if ! ssh-keygen -l -f "${SSH_ADMIN_HOME}/.ssh/authorized_keys" >/dev/null 2>&1; then
+    echo "ERROR: no usable SSH public key found for ${SSH_ADMIN_USER} in ${SSH_ADMIN_HOME}/.ssh/authorized_keys."
     echo "       Refusing to disable password authentication without a key."
     exit 1
   fi
@@ -234,11 +236,21 @@ EOF
     systemctl restart "${SSH_SERVICE}" 2>/dev/null || true
   fi
 
-  if sshd -T 2>/dev/null | grep -qi '^passwordauthentication no$'; then
-    echo "OK: sshd reports PasswordAuthentication no."
-  else
-    echo "WARNING: sshd does not report PasswordAuthentication no; check the Include directive."
+  if ! systemctl is-active --quiet "${SSH_SERVICE}" \
+      && ! systemctl is-active --quiet "${SSH_SERVICE}.socket"; then
+    echo "ERROR: ${SSH_SERVICE} is not active after reload; aborting before firewall changes."
+    exit 1
   fi
+
+  sshd_effective="$(sshd -T 2>/dev/null || true)"
+  if ! grep -qi '^passwordauthentication no$' <<<"${sshd_effective}" \
+      || ! grep -qi '^kbdinteractiveauthentication no$' <<<"${sshd_effective}" \
+      || ! grep -qi '^pubkeyauthentication yes$' <<<"${sshd_effective}" \
+      || ! grep -qi '^permitrootlogin no$' <<<"${sshd_effective}"; then
+    echo "ERROR: sshd effective settings are not keys-only; check the Include directive."
+    exit 1
+  fi
+  echo "OK: sshd reports keys-only authentication."
 fi
 
 # ---------------------------------------------------------------------------
@@ -265,6 +277,10 @@ if [[ "${SONARR_AUTH_ENABLE}" == "true" ]]; then
     echo "Sonarr already requires authentication."
   else
     systemctl stop "${SONARR_SERVICE}" 2>/dev/null || true
+    if systemctl is-active --quiet "${SONARR_SERVICE}"; then
+      echo "ERROR: ${SONARR_SERVICE} is still active; not editing ${SONARR_CONFIG}."
+      exit 1
+    fi
     if python3 - "${SONARR_CONFIG}" <<'PY'
 import sys
 
@@ -286,7 +302,9 @@ with open(path, "w", encoding="utf-8") as handle:
     handle.write(text)
 PY
     then
-      chown --reference="${BACKUP_DIR}/sonarr-config.xml" "${SONARR_CONFIG}"
+      if ! chown --reference="${BACKUP_DIR}/sonarr-config.xml" "${SONARR_CONFIG}"; then
+        echo "WARNING: could not restore ownership of ${SONARR_CONFIG}; Sonarr may not be able to read it."
+      fi
       systemctl start "${SONARR_SERVICE}" 2>/dev/null || systemctl restart "${SONARR_SERVICE}" 2>/dev/null || true
       sleep 2
       if systemctl is-active --quiet "${SONARR_SERVICE}"; then
@@ -310,38 +328,61 @@ if [[ "${FLARESOLVERR_LOCALHOST}" == "true" ]]; then
   echo "--- FlareSolverr: localhost-only host port ---"
   if [[ ! -f "${FLARESOLVERR_COMPOSE}" ]]; then
     echo "WARNING: ${FLARESOLVERR_COMPOSE} not found; skipping FlareSolverr bind."
-  elif grep -q "127.0.0.1:.*${FLARESOLVERR_PORT}:${FLARESOLVERR_PORT}" "${FLARESOLVERR_COMPOSE}"; then
-    echo "FlareSolverr is already bound to 127.0.0.1."
   else
-    if python3 - "${FLARESOLVERR_COMPOSE}" "${FLARESOLVERR_PORT}" <<'PY'
+    flare_action=""
+    if ! flare_action="$(python3 - "${FLARESOLVERR_COMPOSE}" "${FLARESOLVERR_PORT}" <<'PY'
+import re
 import sys
 
 path, port = sys.argv[1], sys.argv[2]
 with open(path, encoding="utf-8") as handle:
     text = handle.read()
 
-old = f'      - "${{PORT:-{port}}}:{port}"'
-new = f'      - "127.0.0.1:${{PORT:-{port}}}:{port}"'
-if old not in text:
-    old = f'      - "{port}:{port}"'
-    new = f'      - "127.0.0.1:{port}:{port}"'
-if old not in text:
-    raise SystemExit(f"{path}: FlareSolverr port mapping {port}:{port} not found")
+pattern = re.compile(
+    r'^(?P<prefix>[ \t]*-[ \t]*")(?P<mapping>[^"]*:' + re.escape(port) + r')"',
+    re.MULTILINE,
+)
+match = pattern.search(text)
+if match is None:
+    raise SystemExit(f"{path}: no quoted port mapping ending in :{port} found")
 
+mapping = match.group("mapping")
+if mapping.startswith("127.0.0.1:"):
+    print("unchanged")
+    raise SystemExit(0)
+
+if mapping.startswith("0.0.0.0:"):
+    mapping = "127.0.0.1:" + mapping[len("0.0.0.0:"):]
+elif mapping.startswith("[::]:"):
+    mapping = "127.0.0.1:" + mapping[len("[::]:"):]
+else:
+    mapping = "127.0.0.1:" + mapping
+
+text = text[:match.start("mapping")] + mapping + text[match.end("mapping"):]
 with open(path, "w", encoding="utf-8") as handle:
-    handle.write(text.replace(old, new, 1))
+    handle.write(text)
+print("changed")
 PY
-    then
-      chown --reference="${BACKUP_DIR}/flaresolverr-compose.yml" "${FLARESOLVERR_COMPOSE}" 2>/dev/null || true
-      if (cd "$(dirname "${FLARESOLVERR_COMPOSE}")" \
-          && docker compose config --quiet \
-          && docker compose up -d "${FLARESOLVERR_SERVICE}"); then
-        echo "OK: FlareSolverr recreated with a localhost-only port."
-      else
-        echo "WARNING: FlareSolverr compose update failed; check docker compose output."
-      fi
-    else
+    )"; then
       echo "WARNING: could not update the FlareSolverr port mapping."
+    else
+      if [[ "${flare_action}" == "unchanged" ]]; then
+        echo "FlareSolverr mapping is already localhost-only."
+      elif [[ "${flare_action}" == "changed" ]]; then
+        chown --reference="${BACKUP_DIR}/flaresolverr-compose.yml" "${FLARESOLVERR_COMPOSE}" 2>/dev/null || true
+      else
+        echo "WARNING: unexpected FlareSolverr update result; not recreating the container."
+        flare_action=""
+      fi
+      if [[ -n "${flare_action}" ]]; then
+        if (cd "$(dirname "${FLARESOLVERR_COMPOSE}")" \
+            && docker compose config --quiet \
+            && docker compose up -d "${FLARESOLVERR_SERVICE}"); then
+          echo "OK: FlareSolverr is running with a localhost-only port."
+        else
+          echo "WARNING: FlareSolverr compose update failed; check docker compose output."
+        fi
+      fi
     fi
   fi
 fi
@@ -383,6 +424,10 @@ pin_deluge_config() {
 
   echo "Stopping ${DELUGE_SERVICE} to edit ${core}..."
   systemctl stop "${DELUGE_SERVICE}" 2>/dev/null || true
+  if systemctl is-active --quiet "${DELUGE_SERVICE}"; then
+    echo "ERROR: ${DELUGE_SERVICE} is still active; not editing ${core}."
+    return 1
+  fi
 
   if python3 - "${core}" "${TORRENT_PORT}" <<'PY'
 import json
@@ -423,27 +468,29 @@ echo
 echo "--- Deluge: pinning listen port to ${TORRENT_PORT} ---"
 if [[ "${DELUGE_PIN}" != "true" ]]; then
   echo "SKIP: DELUGE_PIN is not true; Deluge may use a random port."
-elif ! command -v deluge-console >/dev/null 2>&1; then
-  echo "WARNING: deluge-console not found; Deluge port may randomize."
 elif [[ -z "${DELUGE_UID}" || ! -d "${DELUGE_CFG}" ]]; then
   echo "WARNING: user ${DELUGE_USER} or ${DELUGE_CFG} not found; Deluge port may randomize."
 else
-  deluge_console() {
-    local env_args=(HOME="${DELUGE_HOME}")
-    if [[ -n "${DELUGE_RUNTIME_DIR}" && -d "${DELUGE_RUNTIME_DIR}" ]]; then
-      env_args+=(XDG_RUNTIME_DIR="${DELUGE_RUNTIME_DIR}")
-    fi
-    runuser -u "${DELUGE_USER}" -- env "${env_args[@]}" \
-      timeout 10 deluge-console -c "${DELUGE_CFG}" "$@"
-  }
+  if command -v deluge-console >/dev/null 2>&1; then
+    deluge_console() {
+      local env_args=(HOME="${DELUGE_HOME}")
+      if [[ -n "${DELUGE_RUNTIME_DIR}" && -d "${DELUGE_RUNTIME_DIR}" ]]; then
+        env_args+=(XDG_RUNTIME_DIR="${DELUGE_RUNTIME_DIR}")
+      fi
+      runuser -u "${DELUGE_USER}" -- env "${env_args[@]}" \
+        timeout 10 deluge-console -c "${DELUGE_CFG}" "$@"
+    }
 
-  if deluge_console "config --set random_port False" 2>&1; then
-    deluge_console "config --set listen_ports (${TORRENT_PORT}, ${TORRENT_PORT})" 2>&1 || true
-    sleep 2
-    echo "Deluge values now:"
-    deluge_console "config random_port listen_ports" 2>&1 || true
+    if deluge_console "config --set random_port False" 2>&1; then
+      deluge_console "config --set listen_ports (${TORRENT_PORT}, ${TORRENT_PORT})" 2>&1 || true
+      sleep 2
+      echo "Deluge values now:"
+      deluge_console "config random_port listen_ports" 2>&1 || true
+    else
+      echo "WARNING: could not reach the Deluge daemon via deluge-console."
+    fi
   else
-    echo "WARNING: could not reach the Deluge daemon."
+    echo "WARNING: deluge-console not found; using a direct config edit."
   fi
 
   if ! deluge_is_pinned; then
@@ -494,8 +541,16 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 
+if ! iptables -S DOCKER-USER >/dev/null 2>&1; then
+  echo "ERROR: DOCKER-USER chain not found; is Docker running?" >&2
+  exit 1
+fi
+
 iptables -F DOCKER-USER
-iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+# Allow return traffic for connections initiated from the host/containers, but
+# not pre-existing inbound public connections to Docker-published ports.
+iptables -A DOCKER-USER -m conntrack --ctstate RELATED -j RETURN
+iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN
 iptables -A DOCKER-USER -i lo -j RETURN
 iptables -A DOCKER-USER -s 127.0.0.0/8 -j RETURN
 iptables -A DOCKER-USER -i "${TS_IF}" -j RETURN
@@ -511,7 +566,8 @@ iptables -I FORWARD 1 -j DOCKER-USER
 # IPv6 only if Docker created the chain (Docker IPv6 is usually off).
 if ip6tables -S DOCKER-USER >/dev/null 2>&1; then
   ip6tables -F DOCKER-USER
-  ip6tables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  ip6tables -A DOCKER-USER -m conntrack --ctstate RELATED -j RETURN
+  ip6tables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN
   ip6tables -A DOCKER-USER -i lo -j RETURN
   ip6tables -A DOCKER-USER -s ::1/128 -j RETURN
   ip6tables -A DOCKER-USER -i "${TS_IF}" -j RETURN
@@ -542,7 +598,8 @@ EOS
 systemctl daemon-reload
 systemctl enable docker-lan-tailnet-only.service >/dev/null
 if ! systemctl restart docker-lan-tailnet-only.service; then
-  echo "WARNING: docker-lan-tailnet-only.service failed; Docker-published ports may still be public."
+  echo "ERROR: docker-lan-tailnet-only.service failed; refusing to enable UFW while Docker-published ports may be public."
+  exit 1
 fi
 echo "Docker rules applied:"
 iptables -S DOCKER-USER || true
@@ -583,14 +640,21 @@ ufw status verbose
 # DOCKER-USER is evaluated first, then verify the jump is present.
 echo
 echo "--- Reasserting Docker policy after UFW enable ---"
+docker_policy_ok=1
 if ! /usr/local/sbin/docker-lan-tailnet-only.sh; then
   echo "WARNING: could not reassert Docker rules after enabling UFW."
+  docker_policy_ok=0
 fi
 if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null; then
-  echo "WARNING: Docker FORWARD jump is missing; Docker-published ports may be public."
+  echo "ERROR: Docker FORWARD jump is missing; Docker-published ports may be public."
+  docker_policy_ok=0
 fi
 if ! iptables -C DOCKER-USER -j DROP 2>/dev/null; then
-  echo "WARNING: DOCKER-USER DROP rule is missing; Docker-published ports may be public."
+  echo "ERROR: DOCKER-USER DROP rule is missing; Docker-published ports may be public."
+  docker_policy_ok=0
+fi
+if [[ ${docker_policy_ok} -eq 0 ]]; then
+  DOCKER_POLICY_FAILED=1
 fi
 
 # ---------------------------------------------------------------------------
@@ -659,11 +723,11 @@ echo "--- Nicotine listener ---"
 ss -tlnp 2>/dev/null | grep -E ":${NICOTINE_PORT}\b" || true
 
 # ---------------------------------------------------------------------------
-# 4. Simulated public-source test (network namespace on a non-private subnet)
+# 4. Simulated public-source test (network namespace on a documentation range)
 #    Verifies that a source outside LAN/Tailscale/Docker is blocked.
 # ---------------------------------------------------------------------------
 echo
-echo "--- Simulated public-source test (10.99.99.0/24 -> host) ---"
+echo "--- Simulated public-source test (203.0.113.0/24 -> host) ---"
 public_block_test() (
   local ns="ufwtest$$"
   local veth="ufwv$$"
@@ -677,7 +741,7 @@ public_block_test() (
 
   if ! ip netns add "$ns" 2>/dev/null; then
     echo "SKIP: network namespaces unavailable"
-    return 0
+    return 2
   fi
   trap cleanup_test EXIT
 
@@ -685,19 +749,19 @@ public_block_test() (
     echo "SKIP: veth creation failed"
     cleanup_test
     trap - EXIT
-    return 0
+    return 2
   fi
 
   ip link set "$peer" netns "$ns"
-  ip addr add 10.99.99.1/24 dev "$veth"
+  ip addr add 203.0.113.1/24 dev "$veth"
   ip link set "$veth" up
-  ip netns exec "$ns" ip addr add 10.99.99.2/24 dev "$peer"
+  ip netns exec "$ns" ip addr add 203.0.113.2/24 dev "$peer"
   ip netns exec "$ns" ip link set "$peer" up
   ip netns exec "$ns" ip link set lo up
-  ip netns exec "$ns" ip route add default via 10.99.99.1
+  ip netns exec "$ns" ip route add default via 203.0.113.1
 
   for p in "${PUBLIC_BLOCK_TEST_PORTS[@]}"; do
-    if ip netns exec "$ns" timeout 3 bash -c "echo > /dev/tcp/10.99.99.1/$p" 2>/dev/null; then
+    if ip netns exec "$ns" timeout 3 bash -c "echo > /dev/tcp/203.0.113.1/$p" 2>/dev/null; then
       echo "FAIL: public source reached port ${p}"
       rc=1
     else
@@ -712,11 +776,11 @@ public_block_test() (
 
 rc=0
 public_block_test || rc=$?
-if [[ $rc -eq 0 ]]; then
-  echo "Public-source block test completed (see results above)."
-else
-  echo "WARNING: public-source block test failed; review the rules above."
-fi
+case "$rc" in
+  0) echo "Public-source block test completed (see results above)." ;;
+  2) echo "WARNING: public-source block test could not run; verify from a real public source." ;;
+  *) echo "WARNING: public-source block test failed; review the rules above." ;;
+esac
 
 # ---------------------------------------------------------------------------
 # 5. Summary
@@ -744,13 +808,15 @@ echo "Verify from a phone on cellular (Tailscale OFF): http://<your-public-ip>:$
 echo
 echo "Router: only forward ${PUBLIC_PORT_FORWARDS[*]} to this host."
 echo "        Remove any forwards for ${PRIVATE_PORTS_TO_CLOSE}."
-echo "        UPnP can stay for Deluge; UFW still blocks everything except the allowed ports."
+echo "        UPnP can stay for the peer clients; UFW still blocks everything except the allowed ports."
 echo
 echo "Rollback:"
 echo "  sudo systemctl disable --now docker-lan-tailnet-only.service"
 echo "  sudo iptables -F DOCKER-USER"
+echo "  sudo ufw --force disable"
+echo "  sudo cp -a ${BACKUP_DIR}/ufw/. /etc/ufw/"
 echo "  sudo cp -a ${BACKUP_DIR}/default-ufw /etc/default/ufw"
-echo "  sudo ufw --force reset && sudo ufw disable"
+echo "  # If UFW was enabled before: sudo ufw --force enable"
 if [[ "${DELUGE_PIN}" == "true" ]]; then
   echo "  Deluge: deluge-console \"config --set random_port True\""
 fi
@@ -769,3 +835,15 @@ fi
 echo "  Backups: ${BACKUP_DIR}"
 echo
 echo "Log saved to ${LOG}"
+
+if [[ $rc -ne 0 || ${DOCKER_POLICY_FAILED} -ne 0 ]]; then
+  echo
+  echo "RESULT: firewall rules are applied, but verification failed:"
+  if [[ ${DOCKER_POLICY_FAILED} -ne 0 ]]; then
+    echo "  - Docker-published-port policy could not be verified."
+  fi
+  if [[ $rc -ne 0 ]]; then
+    echo "  - public-source block test did not pass."
+  fi
+  exit 1
+fi

@@ -70,8 +70,9 @@ The `HOST CONFIG` block turns on the optional hardening flags:
   `/etc/ssh/sshd_config.d/99-yesod-hardening.conf` with
   `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
   `PubkeyAuthentication yes`, and `PermitRootLogin no`. The script validates
-  the result with `sshd -t`, reloads SSH, and refuses to disable password
-  authentication if `hoelk` has no public key in `authorized_keys`.
+  the result with `sshd -t`, reloads SSH, verifies the effective `sshd -T`
+  settings, and refuses to disable password authentication if `hoelk` has no
+  usable public key in `authorized_keys`.
 - `DISABLE_LAN_ADVERTISING=true`: disables `avahi-daemon.socket`,
   `avahi-daemon.service`, and `cups-browsed.service`.
 - `SONARR_AUTH_ENABLE=true`: sets Sonarr's `AuthenticationRequired` to
@@ -171,11 +172,17 @@ nc -vz <public-ip> 2234                # only if the router forwards it
 ```bash
 sudo systemctl disable --now docker-lan-tailnet-only.service
 sudo iptables -F DOCKER-USER
+sudo ufw --force disable
+sudo cp -a /root/firewall-backup-yesod-<timestamp>/ufw/. /etc/ufw/
 sudo cp -a /root/firewall-backup-yesod-<timestamp>/default-ufw /etc/default/ufw
-sudo ufw --force reset && sudo ufw disable
+# Only if UFW was enabled before the script ran:
+# sudo ufw --force enable
 sudo rm -f /etc/ssh/sshd_config.d/99-yesod-hardening.conf
 sudo systemctl reload ssh
 ```
+
+If you only need the firewall off, `sudo ufw --force disable` is enough; the
+copy restores previously configured UFW rules and policy files.
 
 Restore the app files from `/root/firewall-backup-yesod-<timestamp>/`:
 
