@@ -167,6 +167,7 @@ nc -vz <public-ip> 2234                # only if the router forwards it
 ```bash
 sudo systemctl disable --now docker-lan-tailnet-only.service
 sudo iptables -F DOCKER-USER
+sudo cp -a /root/firewall-backup-yesod-<timestamp>/default-ufw /etc/default/ufw
 sudo ufw --force reset && sudo ufw disable
 sudo rm -f /etc/ssh/sshd_config.d/99-yesod-hardening.conf
 sudo systemctl reload ssh

@@ -87,11 +87,12 @@ nc -vz 81.217.182.201 34632            # Nicotine+
 ```bash
 sudo systemctl disable --now docker-lan-tailnet-only.service
 sudo iptables -F DOCKER-USER
+sudo cp -a /root/firewall-backup-ushas-<timestamp>/default-ufw /etc/default/ufw
 sudo ufw --force reset && sudo ufw disable
 deluge-console "config --set random_port True"
 ```
 
-Restore from `/root/firewall-backup-ushas-<timestamp>/` if needed.
+Restore the rest from `/root/firewall-backup-ushas-<timestamp>/` if needed.
 
 ## Follow-ups (not changed by the script)
 

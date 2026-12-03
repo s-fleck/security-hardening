@@ -165,6 +165,7 @@ echo
 # Backups
 # ---------------------------------------------------------------------------
 cp -a /etc/ufw "${BACKUP_DIR}/ufw"
+cp -a /etc/default/ufw "${BACKUP_DIR}/default-ufw"
 iptables-save > "${BACKUP_DIR}/iptables.v4"
 ip6tables-save > "${BACKUP_DIR}/iptables.v6" 2>/dev/null || true
 docker ps -a --format '{{.Names}}' > "${BACKUP_DIR}/docker-containers.txt" 2>/dev/null || true
