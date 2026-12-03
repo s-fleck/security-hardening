@@ -99,8 +99,8 @@ path exists:
 Reject or fix if you see:
 
 - `ufw disable`, `DEFAULT_FORWARD_POLICY="ACCEPT"`, or `ufw default allow incoming`.
-- A public allow for `22`, `80`, `443`, `8080`, `8083`, `8096`, `8112`, `8191`,
-  `8989`, `13378`, `19999`, or `9696`.
+- A public allow for `22`, `53`, `80`, `443`, `8080`, `8083`, `8096`, `8112`,
+  `8191`, `8443`, `8989`, `13378`, `19999`, or `9696`.
 - `-j ACCEPT` before the final `DROP` in `DOCKER-USER` for a broad source.
 - Literal IPs, usernames, or interface names outside the `HOST CONFIG` block.
 - A second host whose body differs from `ushas` without a documented reason.

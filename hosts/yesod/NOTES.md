@@ -153,7 +153,7 @@ nc -vz <public-ip> 2234                # only if the router forwards it
 - Forward only `50430/tcp+udp` (Deluge) and `2234/tcp` (Nicotine+) to
   `192.168.0.104`.
 - Remove any forwards for
-  `22, 53, 80, 443, 8080, 8083, 8096, 8112, 8191, 8989, 9696, 13378, 19999`.
+  `22, 53, 80, 443, 8080, 8083, 8096, 8112, 8191, 8443, 8989, 9696, 13378, 19999`.
 - `41641/udp` is allowed through UFW for Tailscale direct connections. A
   router forward is optional; Tailscale NAT traversal usually works without
   one.
