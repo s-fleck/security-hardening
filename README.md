@@ -33,18 +33,41 @@ Two enforcement layers, because UFW does not see Docker-published ports:
    `docker-lan-tailnet-only.service`, so it is re-applied when Docker restarts
    and at boot.
 
+The script installs the Docker rules before enabling UFW and reasserts them
+afterward, so enabling the firewall does not briefly expose Docker-published
+ports.
+
+### Optional app hardening
+
+The `HOST CONFIG` block also contains flags for host-level issues that are not
+firewall rules. They default to `false`; enable them only on hosts that need
+them:
+
+| Flag | Effect |
+|---|---|
+| `SSH_KEY_ONLY` | Installs an `sshd_config.d` drop-in (keys only, no root login), validates it with `sshd -t`, and reloads SSH. Aborts if the admin user has no `authorized_keys`. |
+| `DISABLE_LAN_ADVERTISING` | Disables `avahi-daemon` and `cups-browsed`. |
+| `SONARR_AUTH_ENABLE` | Sets Sonarr's `AuthenticationRequired` to `Enabled` and restarts Sonarr. |
+| `FLARESOLVERR_LOCALHOST` | Changes the FlareSolverr compose port mapping to `127.0.0.1:<port>:<port>` and recreates the container. |
+
+Each enabled flag backs up the file or service state it changes under
+`/root/firewall-backup-<host>-<timestamp>/`.
+
 ## Hosts
 
 | Host | OS | LAN | Tailscale | Public inbound |
 |---|---|---|---|---|
 | `ushas` | Ubuntu 26.04 | `192.168.0.106/24` | `100.64.233.120` | `50533/tcp+udp` (Deluge), `34632/tcp` (Nicotine+), `41641/udp` (Tailscale) |
+| `yesod` | Ubuntu 26.04 | `192.168.0.104/24` | `100.75.203.27` | `50430/tcp+udp` (Deluge), `2234/tcp` (Nicotine+), `41641/udp` (Tailscale) |
 
-See `hosts/ushas/NOTES.md` for the audit findings and open follow-ups.
+See `hosts/<name>/NOTES.md` for the audit findings and open follow-ups. `yesod`
+also enables the optional SSH, Avahi/CUPS, Sonarr, and FlareSolverr hardening
+flags.
 
 ## Run a host script
 
 ```bash
-sudo hosts/ushas/firewall-lockdown.sh
+sudo hosts/<name>/firewall-lockdown.sh
 ```
 
 The script:

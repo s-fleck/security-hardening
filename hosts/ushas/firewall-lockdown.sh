@@ -7,6 +7,10 @@
 #   Public internet                  -> only the peer ports listed below
 #   Everything else                  -> deny
 #
+# Optional host-level hardening (off by default):
+#   SSH keys-only, Avahi/CUPS browsing off, Sonarr auth on,
+#   FlareSolverr bound to localhost.
+#
 # This script is intentionally self-contained. To add another host:
 #   1. cp -r hosts/ushas hosts/<name>
 #   2. Edit only the HOST CONFIG block below.
@@ -19,7 +23,7 @@
 #   sudo systemctl disable --now docker-lan-tailnet-only.service
 #   sudo iptables -F DOCKER-USER
 #   sudo ufw --force reset && sudo ufw disable
-#   Backups are under /root/firewall-backup-<host>-<timestamp>/
+#   Restore app configuration from /root/firewall-backup-<host>-<timestamp>/.
 #
 set -euo pipefail
 
@@ -51,6 +55,23 @@ DELUGE_HOME="/home/hoelk"
 DELUGE_SERVICE="deluged"
 DELUGE_CFG="${DELUGE_HOME}/.config/deluge"
 
+# Optional app hardening. Keep these "false" unless the host needs them.
+SSH_KEY_ONLY="false"
+SSH_SERVICE="ssh"
+SSH_ADMIN_USER="hoelk"
+SSH_ADMIN_HOME="/home/hoelk"
+
+DISABLE_LAN_ADVERTISING="false"
+
+SONARR_AUTH_ENABLE="false"
+SONARR_SERVICE="sonarr"
+SONARR_CONFIG="/var/lib/sonarr/config.xml"
+
+FLARESOLVERR_LOCALHOST="false"
+FLARESOLVERR_SERVICE="flaresolverr"
+FLARESOLVERR_PORT="8191"
+FLARESOLVERR_COMPOSE="/home/hoelk/docker/prowlarr/docker-compose.yml"
+
 # Service URLs checked from the host after applying the rules.
 # Format: "url|label"
 CHECK_URLS=(
@@ -65,11 +86,11 @@ CHECK_URLS=(
 )
 
 # Ports that a simulated public source must NOT reach.
-PUBLIC_BLOCK_TEST_PORTS=(22 8989 8112 19999 8080 8096 80)
+PUBLIC_BLOCK_TEST_PORTS=(22 53 80 443 8080 8096 8112 8191 8989 9696 19999)
 
 # Router guidance printed at the end.
 PUBLIC_PORT_FORWARDS=("${TORRENT_PORT}" "${NICOTINE_PORT}")
-PRIVATE_PORTS_TO_CLOSE="22 80 443 8080 8096 8112 8191 8989 19999 9696"
+PRIVATE_PORTS_TO_CLOSE="22 53 80 443 8080 8096 8112 8191 8989 19999 9696"
 VERIFY_LAN_URL="http://${LAN_IP}:8096"
 VERIFY_TS_URL="http://${HOST_NAME}:8096"
 VERIFY_PUBLIC_PORT="8096"
@@ -83,7 +104,12 @@ if [[ ${EUID} -ne 0 ]]; then
 fi
 
 DELUGE_UID="$(id -u "${DELUGE_USER}" 2>/dev/null || true)"
-DELUGE_RUNTIME_DIR="/run/user/${DELUGE_UID}"
+if [[ -n "${DELUGE_UID}" ]]; then
+  DELUGE_RUNTIME_DIR="/run/user/${DELUGE_UID}"
+else
+  DELUGE_RUNTIME_DIR=""
+fi
+SSH_DROPIN="/etc/ssh/sshd_config.d/99-${HOST_NAME}-hardening.conf"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="/tmp/opencode/firewall-lockdown-${HOST_NAME}-${STAMP}.log"
@@ -134,14 +160,255 @@ cp -a /etc/ufw "${BACKUP_DIR}/ufw"
 iptables-save > "${BACKUP_DIR}/iptables.v4"
 ip6tables-save > "${BACKUP_DIR}/iptables.v6" 2>/dev/null || true
 docker ps -a --format '{{.Names}}' > "${BACKUP_DIR}/docker-containers.txt" 2>/dev/null || true
-cp -a /var/lib/deluged/config/core.conf "${BACKUP_DIR}/deluge-core.conf" 2>/dev/null || true
+
+if [[ -f "${DELUGE_CFG}/core.conf" ]]; then
+  cp -a "${DELUGE_CFG}/core.conf" "${BACKUP_DIR}/deluge-core.conf"
+fi
+
+if [[ "${SSH_KEY_ONLY}" == "true" && -d /etc/ssh/sshd_config.d ]]; then
+  cp -a /etc/ssh/sshd_config.d "${BACKUP_DIR}/sshd_config.d"
+fi
+
+if [[ "${SONARR_AUTH_ENABLE}" == "true" && -f "${SONARR_CONFIG}" ]]; then
+  cp -a "${SONARR_CONFIG}" "${BACKUP_DIR}/sonarr-config.xml"
+fi
+
+if [[ "${FLARESOLVERR_LOCALHOST}" == "true" && -f "${FLARESOLVERR_COMPOSE}" ]]; then
+  cp -a "${FLARESOLVERR_COMPOSE}" "${BACKUP_DIR}/flaresolverr-compose.yml"
+fi
+
+if [[ "${DISABLE_LAN_ADVERTISING}" == "true" ]]; then
+  {
+    for unit in avahi-daemon.service avahi-daemon.socket cups-browsed.service; do
+      enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+      active="$(systemctl is-active "$unit" 2>/dev/null || true)"
+      printf '%s %s %s\n' "$unit" "${enabled:-unknown}" "${active:-unknown}"
+    done
+  } > "${BACKUP_DIR}/service-states.txt"
+fi
+
 echo "Backups written to ${BACKUP_DIR}"
+
+# ---------------------------------------------------------------------------
+# Optional: SSH keys-only authentication
+# ---------------------------------------------------------------------------
+if [[ "${SSH_KEY_ONLY}" == "true" ]]; then
+  echo
+  echo "--- SSH: keys-only authentication ---"
+  if ! grep -qE '(^|[[:space:]])(ssh-(rsa|ed25519|dss)|ecdsa-sha2-|sk-ssh-)' \
+      "${SSH_ADMIN_HOME}/.ssh/authorized_keys" 2>/dev/null; then
+    echo "ERROR: no SSH public key found for ${SSH_ADMIN_USER} in ${SSH_ADMIN_HOME}/.ssh/authorized_keys."
+    echo "       Refusing to disable password authentication without a key."
+    exit 1
+  fi
+
+  install -d -m 0755 /etc/ssh/sshd_config.d
+  cat > "${SSH_DROPIN}" <<EOF
+# Managed by hosts/${HOST_NAME}/firewall-lockdown.sh
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+PermitRootLogin no
+EOF
+  chmod 0644 "${SSH_DROPIN}"
+
+  if ! sshd -t; then
+    echo "ERROR: sshd configuration test failed; removing ${SSH_DROPIN}"
+    rm -f "${SSH_DROPIN}"
+    exit 1
+  fi
+
+  if systemctl reload "${SSH_SERVICE}" 2>/dev/null; then
+    echo "SSH reloaded."
+  else
+    systemctl restart "${SSH_SERVICE}" 2>/dev/null || true
+  fi
+
+  if sshd -T 2>/dev/null | grep -qi '^passwordauthentication no$'; then
+    echo "OK: sshd reports PasswordAuthentication no."
+  else
+    echo "WARNING: sshd does not report PasswordAuthentication no; check the Include directive."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Optional: disable LAN service advertising
+# ---------------------------------------------------------------------------
+if [[ "${DISABLE_LAN_ADVERTISING}" == "true" ]]; then
+  echo
+  echo "--- Disabling Avahi/mDNS and CUPS browsing ---"
+  for unit in avahi-daemon.socket avahi-daemon.service cups-browsed.service; do
+    systemctl disable --now "$unit" 2>/dev/null || true
+    printf '%-28s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null || true)"
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# Optional: Sonarr requires authentication even for "local" addresses
+# ---------------------------------------------------------------------------
+if [[ "${SONARR_AUTH_ENABLE}" == "true" ]]; then
+  echo
+  echo "--- Sonarr: requiring authentication ---"
+  if [[ ! -f "${SONARR_CONFIG}" ]]; then
+    echo "WARNING: ${SONARR_CONFIG} not found; skipping Sonarr auth."
+  elif grep -q '<AuthenticationRequired>Enabled</AuthenticationRequired>' "${SONARR_CONFIG}"; then
+    echo "Sonarr already requires authentication."
+  else
+    systemctl stop "${SONARR_SERVICE}" 2>/dev/null || true
+    if python3 - "${SONARR_CONFIG}" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+
+start_tag = "<AuthenticationRequired>"
+end_tag = "</AuthenticationRequired>"
+start = text.find(start_tag)
+if start < 0:
+    raise SystemExit(f"{path}: {start_tag} not found")
+end = text.find(end_tag, start)
+if end < 0:
+    raise SystemExit(f"{path}: {end_tag} not found")
+
+text = text[:start] + start_tag + "Enabled" + text[end:]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
+    then
+      chown --reference="${BACKUP_DIR}/sonarr-config.xml" "${SONARR_CONFIG}"
+      systemctl start "${SONARR_SERVICE}" 2>/dev/null || systemctl restart "${SONARR_SERVICE}" 2>/dev/null || true
+      sleep 2
+      if systemctl is-active --quiet "${SONARR_SERVICE}"; then
+        echo "OK: Sonarr restarted with authentication enabled."
+      else
+        echo "WARNING: Sonarr is not active; check its log."
+      fi
+    else
+      echo "ERROR: could not update ${SONARR_CONFIG}; restarting Sonarr."
+      systemctl start "${SONARR_SERVICE}" 2>/dev/null || true
+      exit 1
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Optional: FlareSolverr has no auth; bind its host port to localhost only
+# ---------------------------------------------------------------------------
+if [[ "${FLARESOLVERR_LOCALHOST}" == "true" ]]; then
+  echo
+  echo "--- FlareSolverr: localhost-only host port ---"
+  if [[ ! -f "${FLARESOLVERR_COMPOSE}" ]]; then
+    echo "WARNING: ${FLARESOLVERR_COMPOSE} not found; skipping FlareSolverr bind."
+  elif grep -q "127.0.0.1:.*${FLARESOLVERR_PORT}:${FLARESOLVERR_PORT}" "${FLARESOLVERR_COMPOSE}"; then
+    echo "FlareSolverr is already bound to 127.0.0.1."
+  else
+    if python3 - "${FLARESOLVERR_COMPOSE}" "${FLARESOLVERR_PORT}" <<'PY'
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+
+old = f'      - "${{PORT:-{port}}}:{port}"'
+new = f'      - "127.0.0.1:${{PORT:-{port}}}:{port}"'
+if old not in text:
+    old = f'      - "{port}:{port}"'
+    new = f'      - "127.0.0.1:{port}:{port}"'
+if old not in text:
+    raise SystemExit(f"{path}: FlareSolverr port mapping {port}:{port} not found")
+
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text.replace(old, new, 1))
+PY
+    then
+      chown --reference="${BACKUP_DIR}/flaresolverr-compose.yml" "${FLARESOLVERR_COMPOSE}" 2>/dev/null || true
+      if (cd "$(dirname "${FLARESOLVERR_COMPOSE}")" \
+          && docker compose config --quiet \
+          && docker compose up -d "${FLARESOLVERR_SERVICE}"); then
+        echo "OK: FlareSolverr recreated with a localhost-only port."
+      else
+        echo "WARNING: FlareSolverr compose update failed; check docker compose output."
+      fi
+    else
+      echo "WARNING: could not update the FlareSolverr port mapping."
+    fi
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 0. Pin Deluge to a stable listen port.
 #    Deluge may be configured with random_port=True, so without this the
 #    torrent port changes on every restart and the firewall rule stops matching.
 # ---------------------------------------------------------------------------
+deluge_is_pinned() {
+  local core="${DELUGE_CFG}/core.conf"
+  [[ -f "${core}" ]] || return 1
+  python3 - "${core}" "${TORRENT_PORT}" <<'PY'
+import json
+import sys
+
+path, port = sys.argv[1], int(sys.argv[2])
+try:
+    with open(path, encoding="utf-8") as handle:
+        config = json.load(handle)
+except Exception as exc:
+    print(f"Could not read {path}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+if config.get("random_port") is False and config.get("listen_ports") == [port, port]:
+    raise SystemExit(0)
+
+print(f"{path}: random_port={config.get('random_port')} listen_ports={config.get('listen_ports')}")
+raise SystemExit(1)
+PY
+}
+
+pin_deluge_config() {
+  local core="${DELUGE_CFG}/core.conf"
+  if [[ ! -f "${core}" ]]; then
+    echo "WARNING: ${core} not found; cannot pin Deluge."
+    return 1
+  fi
+
+  echo "Stopping ${DELUGE_SERVICE} to edit ${core}..."
+  systemctl stop "${DELUGE_SERVICE}" 2>/dev/null || true
+
+  if python3 - "${core}" "${TORRENT_PORT}" <<'PY'
+import json
+import sys
+
+path, port = sys.argv[1], int(sys.argv[2])
+with open(path, encoding="utf-8") as handle:
+    config = json.load(handle)
+
+changed = False
+if config.get("random_port") is not False:
+    config["random_port"] = False
+    changed = True
+if config.get("listen_ports") != [port, port]:
+    config["listen_ports"] = [port, port]
+    changed = True
+
+if changed:
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    print(f"Updated {path}: random_port=False listen_ports=[{port},{port}]")
+else:
+    print(f"{path} already has random_port=False listen_ports=[{port},{port}]")
+PY
+  then
+    systemctl start "${DELUGE_SERVICE}" 2>/dev/null || true
+    sleep 3
+    return 0
+  fi
+
+  echo "WARNING: failed to edit ${core}; restarting ${DELUGE_SERVICE}."
+  systemctl start "${DELUGE_SERVICE}" 2>/dev/null || true
+  return 1
+}
+
 echo
 echo "--- Deluge: pinning listen port to ${TORRENT_PORT} ---"
 if [[ "${DELUGE_PIN}" != "true" ]]; then
@@ -152,66 +419,50 @@ elif [[ -z "${DELUGE_UID}" || ! -d "${DELUGE_CFG}" ]]; then
   echo "WARNING: user ${DELUGE_USER} or ${DELUGE_CFG} not found; Deluge port may randomize."
 else
   deluge_console() {
-    runuser -u "${DELUGE_USER}" -- env HOME="${DELUGE_HOME}" \
-      XDG_RUNTIME_DIR="${DELUGE_RUNTIME_DIR}" \
+    local env_args=(HOME="${DELUGE_HOME}")
+    if [[ -n "${DELUGE_RUNTIME_DIR}" && -d "${DELUGE_RUNTIME_DIR}" ]]; then
+      env_args+=(XDG_RUNTIME_DIR="${DELUGE_RUNTIME_DIR}")
+    fi
+    runuser -u "${DELUGE_USER}" -- env "${env_args[@]}" \
       timeout 10 deluge-console -c "${DELUGE_CFG}" "$@"
   }
+
   if deluge_console "config --set random_port False" 2>&1; then
     deluge_console "config --set listen_ports (${TORRENT_PORT}, ${TORRENT_PORT})" 2>&1 || true
     sleep 2
     echo "Deluge values now:"
     deluge_console "config random_port listen_ports" 2>&1 || true
-    if ! ss -ltnup 2>/dev/null | grep -qE ":${TORRENT_PORT}[[:space:]]"; then
-      echo "Deluge is not listening on ${TORRENT_PORT}; restarting ${DELUGE_SERVICE}..."
-      systemctl restart "${DELUGE_SERVICE}" || true
-      sleep 3
-    fi
-    if ss -ltnup 2>/dev/null | grep -qE ":${TORRENT_PORT}[[:space:]]"; then
-      echo "OK: Deluge is listening on ${TORRENT_PORT}."
-    else
-      echo "WARNING: Deluge is not listening on ${TORRENT_PORT}; check /var/log/deluged/daemon.log."
-    fi
   else
     echo "WARNING: could not reach the Deluge daemon."
+  fi
+
+  if ! deluge_is_pinned; then
+    echo "Deluge config is not pinned; trying a direct edit of ${DELUGE_CFG}/core.conf..."
+    pin_deluge_config || true
+  fi
+
+  if ! ss -ltnup 2>/dev/null | grep -qE ":${TORRENT_PORT}[[:space:]]"; then
+    echo "Deluge is not listening on ${TORRENT_PORT}; restarting ${DELUGE_SERVICE}..."
+    systemctl restart "${DELUGE_SERVICE}" || true
+    sleep 3
+  fi
+
+  if deluge_is_pinned && ss -ltnup 2>/dev/null | grep -qE ":${TORRENT_PORT}[[:space:]]"; then
+    echo "OK: Deluge is pinned and listening on ${TORRENT_PORT}."
+  else
+    echo "WARNING: Deluge is not pinned or not listening on ${TORRENT_PORT}; check /var/log/deluged/daemon.log."
     echo "         Pin it manually: deluge-console \"config --set random_port False\""
     echo "                         deluge-console \"config --set listen_ports (${TORRENT_PORT}, ${TORRENT_PORT})\""
   fi
 fi
 
 # ---------------------------------------------------------------------------
-# 1. UFW
+# 1. Docker: restrict published ports to LAN + Tailscale + Docker networks.
+#    Install this before enabling UFW so enabling the firewall does not open
+#    a short window where Docker-published ports are still reachable.
 # ---------------------------------------------------------------------------
 echo
-echo "--- Applying UFW policy ---"
-ufw --force reset
-ufw default deny incoming
-ufw default allow outgoing
-ufw default deny routed
-ufw logging low
-
-ufw allow in on lo comment 'loopback'
-ufw allow in on "${TS_IF}" comment 'Tailscale interface'
-ufw allow from "${TS_CIDR}" comment 'Tailscale CGNAT range'
-
-ufw allow from "${LAN_CIDR}" comment 'LAN'
-ufw allow from "${DOCKER_CIDR}" comment 'Docker networks'
-
-ufw allow "${TORRENT_PORT}/tcp" comment 'Deluge torrent (public)'
-ufw allow "${TORRENT_PORT}/udp" comment 'Deluge torrent (public)'
-ufw allow "${NICOTINE_PORT}/tcp" comment 'Nicotine+ Soulseek (public)'
-ufw allow "${TS_PORT}/udp" comment 'Tailscale direct (public)'
-
-UFW_RULES_READY=1
-ufw --force enable
-echo "UFW enabled."
-ufw status verbose
-
-# ---------------------------------------------------------------------------
-# 2. Docker: restrict published ports to LAN + Tailscale + Docker networks.
-#    UFW does not see Docker-published ports, so this is a separate chain.
-# ---------------------------------------------------------------------------
-echo
-echo "--- Applying Docker published-port policy ---"
+echo "--- Installing Docker published-port policy ---"
 cat > /usr/local/sbin/docker-lan-tailnet-only.sh <<EOS
 #!/usr/bin/env bash
 set -euo pipefail
@@ -243,6 +494,10 @@ iptables -A DOCKER-USER -s "${LAN_CIDR}" -j RETURN
 iptables -A DOCKER-USER -s "${DOCKER_CIDR}" -j RETURN
 iptables -A DOCKER-USER -j DROP
 
+# Make sure Docker's filter is evaluated before UFW's FORWARD chains.
+while iptables -D FORWARD -j DOCKER-USER 2>/dev/null; do :; done
+iptables -I FORWARD 1 -j DOCKER-USER
+
 # IPv6 only if Docker created the chain (Docker IPv6 is usually off).
 if ip6tables -S DOCKER-USER >/dev/null 2>&1; then
   ip6tables -F DOCKER-USER
@@ -251,6 +506,9 @@ if ip6tables -S DOCKER-USER >/dev/null 2>&1; then
   ip6tables -A DOCKER-USER -s ::1/128 -j RETURN
   ip6tables -A DOCKER-USER -i "${TS_IF}" -j RETURN
   ip6tables -A DOCKER-USER -j DROP
+
+  while ip6tables -D FORWARD -j DOCKER-USER 2>/dev/null; do :; done
+  ip6tables -I FORWARD 1 -j DOCKER-USER
 fi
 EOS
 chmod 0755 /usr/local/sbin/docker-lan-tailnet-only.sh
@@ -278,6 +536,52 @@ if ! systemctl restart docker-lan-tailnet-only.service; then
 fi
 echo "Docker rules applied:"
 iptables -S DOCKER-USER || true
+
+# ---------------------------------------------------------------------------
+# 2. UFW
+# ---------------------------------------------------------------------------
+echo
+echo "--- Applying UFW policy ---"
+ufw --force reset
+ufw default deny incoming
+ufw default allow outgoing
+ufw default deny routed
+ufw logging low
+
+ufw allow in on lo comment 'loopback'
+ufw allow in on "${TS_IF}" comment 'Tailscale interface'
+ufw allow from "${TS_CIDR}" comment 'Tailscale CGNAT range'
+
+ufw allow from "${LAN_CIDR}" comment 'LAN'
+ufw allow from "${DOCKER_CIDR}" comment 'Docker networks'
+
+ufw allow "${TORRENT_PORT}/tcp" comment 'Deluge torrent (public)'
+ufw allow "${TORRENT_PORT}/udp" comment 'Deluge torrent (public)'
+ufw allow "${NICOTINE_PORT}/tcp" comment 'Nicotine+ Soulseek (public)'
+ufw allow "${TS_PORT}/udp" comment 'Tailscale direct (public)'
+
+UFW_RULES_READY=1
+ufw --force enable
+if ! ufw status 2>/dev/null | grep -q '^Status: active'; then
+  echo "ERROR: UFW is not active after enable."
+  exit 1
+fi
+echo "UFW enabled."
+ufw status verbose
+
+# UFW may reorder FORWARD jumps when it enables. Reassert the Docker filter so
+# DOCKER-USER is evaluated first, then verify the jump is present.
+echo
+echo "--- Reasserting Docker policy after UFW enable ---"
+if ! /usr/local/sbin/docker-lan-tailnet-only.sh; then
+  echo "WARNING: could not reassert Docker rules after enabling UFW."
+fi
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null; then
+  echo "WARNING: Docker FORWARD jump is missing; Docker-published ports may be public."
+fi
+if ! iptables -C DOCKER-USER -j DROP 2>/dev/null; then
+  echo "WARNING: DOCKER-USER DROP rule is missing; Docker-published ports may be public."
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Verification
@@ -310,6 +614,39 @@ check_url() {
 for entry in "${CHECK_URLS[@]}"; do
   check_url "${entry%%|*}" "${entry#*|}"
 done
+
+if [[ "${SSH_KEY_ONLY}" == "true" ]]; then
+  echo
+  echo "--- SSH effective settings ---"
+  sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin)\b' || true
+fi
+
+if [[ "${DISABLE_LAN_ADVERTISING}" == "true" ]]; then
+  echo
+  echo "--- Avahi / CUPS browsing state ---"
+  for unit in avahi-daemon.service avahi-daemon.socket cups-browsed.service; do
+    printf '%-28s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null || true)"
+  done
+fi
+
+if [[ "${FLARESOLVERR_LOCALHOST}" == "true" ]]; then
+  echo
+  echo "--- FlareSolverr bind (should be 127.0.0.1 only) ---"
+  ss -tlnp 'sport = :'"${FLARESOLVERR_PORT}" 2>/dev/null || true
+fi
+
+if [[ "${SONARR_AUTH_ENABLE}" == "true" ]]; then
+  echo
+  echo "--- Sonarr authentication setting ---"
+  grep -o '<AuthenticationRequired>[^<]*' "${SONARR_CONFIG}" 2>/dev/null || true
+fi
+
+echo
+echo "--- Deluge peer listeners ---"
+ss -lntup 2>/dev/null | grep -E ":${TORRENT_PORT}\b" || true
+echo
+echo "--- Nicotine listener ---"
+ss -tlnp 2>/dev/null | grep -E ":${NICOTINE_PORT}\b" || true
 
 # ---------------------------------------------------------------------------
 # 4. Simulated public-source test (network namespace on a non-private subnet)
@@ -378,6 +715,18 @@ echo
 echo "=== Done ==="
 echo "Policy: LAN + Tailscale + Docker networks = full access;"
 echo "        public = ${TORRENT_PORT}/tcp+udp (Deluge), ${NICOTINE_PORT}/tcp (Nicotine+), ${TS_PORT}/udp (Tailscale)."
+if [[ "${SSH_KEY_ONLY}" == "true" ]]; then
+  echo "SSH:    keys-only. Keep this session open; verify a new LAN/Tailscale session before closing it."
+fi
+if [[ "${DISABLE_LAN_ADVERTISING}" == "true" ]]; then
+  echo "LAN:    Avahi/mDNS and CUPS browsing disabled."
+fi
+if [[ "${SONARR_AUTH_ENABLE}" == "true" ]]; then
+  echo "Sonarr: authentication required for all addresses."
+fi
+if [[ "${FLARESOLVERR_LOCALHOST}" == "true" ]]; then
+  echo "FlareSolverr: host port ${FLARESOLVERR_PORT} bound to 127.0.0.1."
+fi
 echo
 echo "Verify from a real LAN device (no Tailscale):  ${VERIFY_LAN_URL}"
 echo "Verify from a tailnet device:                  ${VERIFY_TS_URL}"
@@ -393,6 +742,18 @@ echo "  sudo iptables -F DOCKER-USER"
 echo "  sudo ufw --force reset && sudo ufw disable"
 if [[ "${DELUGE_PIN}" == "true" ]]; then
   echo "  Deluge: deluge-console \"config --set random_port True\""
+fi
+if [[ "${SSH_KEY_ONLY}" == "true" ]]; then
+  echo "  SSH:    rm -f ${SSH_DROPIN} && sudo systemctl reload ${SSH_SERVICE}"
+fi
+if [[ "${DISABLE_LAN_ADVERTISING}" == "true" ]]; then
+  echo "  Avahi/CUPS state: cat ${BACKUP_DIR}/service-states.txt"
+fi
+if [[ "${SONARR_AUTH_ENABLE}" == "true" ]]; then
+  echo "  Sonarr: cp ${BACKUP_DIR}/sonarr-config.xml ${SONARR_CONFIG}"
+fi
+if [[ "${FLARESOLVERR_LOCALHOST}" == "true" ]]; then
+  echo "  FlareSolverr: cp ${BACKUP_DIR}/flaresolverr-compose.yml ${FLARESOLVERR_COMPOSE}"
 fi
 echo "  Backups: ${BACKUP_DIR}"
 echo

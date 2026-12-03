@@ -69,27 +69,45 @@ Docker publishes ports through its own chains, bypassing UFW. Check that:
       and `tailscale serve` are unaffected because they are tailnet-side.
 - [ ] DNS: LAN clients can still reach Pi-hole on `53` (Docker rule covers it).
 
-## 7. Verification
+## 7. Optional app hardening
+
+Only enable these flags when the host actually has the service and a backup
+path exists:
+
+- [ ] `SSH_KEY_ONLY`: the admin user has at least one key in `authorized_keys`;
+      the drop-in passes `sshd -t`; `sshd -T` reports
+      `passwordauthentication no`.
+- [ ] `DISABLE_LAN_ADVERTISING`: the host has no printers or mDNS consumers
+      that need Avahi/CUPS browsing.
+- [ ] `SONARR_AUTH_ENABLE`: Sonarr is restarted after the config edit, and
+      API-key integrations (for example Prowlarr) still work.
+- [ ] `FLARESOLVERR_LOCALHOST`: the compose mapping is
+      `127.0.0.1:<port>:<port>`; containers on the same Docker network can
+      still reach the service by container name.
+- [ ] Every enabled flag has a matching backup and rollback command in the
+      host's `NOTES.md`.
+
+## 8. Verification
 
 - [ ] Local checks hit both the LAN IP and the Tailscale IP.
 - [ ] The simulated public-source test runs from a non-private subnet and
       fails closed if namespaces are unavailable.
 - [ ] The summary prints the correct router forwards and rollback steps.
 
-## 8. Red flags
+## 9. Red flags
 
 Reject or fix if you see:
 
 - `ufw disable`, `DEFAULT_FORWARD_POLICY="ACCEPT"`, or `ufw default allow incoming`.
-- A public allow for `22`, `80`, `443`, `8080`, `8096`, `8112`, `8191`,
-  `8989`, `19999`, or `9696`.
+- A public allow for `22`, `80`, `443`, `8080`, `8083`, `8096`, `8112`, `8191`,
+  `8989`, `13378`, `19999`, or `9696`.
 - `-j ACCEPT` before the final `DROP` in `DOCKER-USER` for a broad source.
 - Literal IPs, usernames, or interface names outside the `HOST CONFIG` block.
 - A second host whose body differs from `ushas` without a documented reason.
 - Rollback instructions that do not restore the previous firewall state.
 
-## 9. Follow-ups
+## 10. Follow-ups
 
-Record findings that are out of scope for the firewall script in the host's
+Record findings that remain out of scope for the script in the host's
 `NOTES.md` (for example: services running as `docker` group members, plaintext
-secrets, auth disabled for local addresses).
+secrets, or unauthenticated admin UIs).

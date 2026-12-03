@@ -77,7 +77,7 @@ nc -vz 81.217.182.201 34632            # Nicotine+
 ## Router
 
 - Forward only `50533` (Deluge) and `34632` (Nicotine+) to `192.168.0.106`.
-- Remove any forwards for `22, 80, 443, 8080, 8096, 8112, 8191, 8989, 19999, 9696`.
+- Remove any forwards for `22, 53, 80, 443, 8080, 8096, 8112, 8191, 8989, 19999, 9696`.
 - UPnP can stay for Deluge; UFW still blocks everything except the allowed ports.
 - Nicotine+ has UPnP disabled, so it needs a static `34632/tcp` forward for
   incoming peers. Outgoing downloads work without it.
